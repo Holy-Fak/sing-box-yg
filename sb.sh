@@ -1,5 +1,9 @@
 #!/bin/bash
 export LANG=en_US.UTF-8
+sb_repo=Holy-Fak/sing-box-yg
+sb_source=https://raw.githubusercontent.com/$sb_repo/main
+sb_local_version=v26.4.11-naive.4
+sb_local_path=$(readlink -f "$0")
 red='\033[0;31m'
 green='\033[0;32m'
 yellow='\033[0;33m'
@@ -13,6 +17,90 @@ blue(){ echo -e "\033[36m\033[01m$1\033[0m";}
 white(){ echo -e "\033[37m\033[01m$1\033[0m";}
 readp(){ read -p "$(yellow "$1")" $2;}
 [[ $EUID -ne 0 ]] && yellow "请以root模式运行脚本" && exit
+
+core_auto_enabled(){
+    crontab -l 2>/dev/null | grep -q '^[^#].*# sb-core-auto-update$'
+}
+
+core_running(){
+    if command -v apk >/dev/null; then
+        rc-service sing-box status >/dev/null
+    else
+        systemctl is-active --quiet sing-box
+    fi
+}
+
+core_restart(){
+    if command -v apk >/dev/null; then
+        rc-service sing-box restart || return 1
+    else
+        systemctl restart sing-box || return 1
+    fi
+    sleep 3
+    core_running
+}
+
+# 定时任务在交互初始化之前执行，不安装依赖、不重写配置、不启动已关闭的服务。
+core_auto_update() (
+    set -o pipefail
+    umask 077
+    local dir=/etc/s-box tmp current latest base arch name digest
+    local -a download=(curl -fsSL --retry 2 --connect-timeout 15 --max-time 300)
+    [[ -x $dir/sing-box && -s $dir/sb.json ]] || return 1
+    exec 9>"$dir/core-update.lock" || return 1
+    flock -n 9 || { echo "已有内核更新任务在运行，跳过。"; return 1; }
+    core_auto_enabled && core_running || { echo "自动更新或服务已关闭，跳过。"; return 0; }
+    case $(uname -m) in
+        x86_64) arch=amd64 ;;
+        aarch64) arch=arm64 ;;
+        armv7l) arch=armv7 ;;
+        *) echo "不支持此架构。"; return 1 ;;
+    esac
+    current=$("$dir/sing-box" version | awk 'NR==1 {print $NF}') || return 1
+    [[ $current =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || return 1
+    tmp=$(mktemp -d "$dir/.core.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    "${download[@]}" https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$tmp/release" || return 1
+    latest=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name | ltrimstr("v")' "$tmp/release") || return 1
+    [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    base=${current%%-*}
+    if [[ $latest == "$current" || $(printf '%s\n' "$base" "$latest" | sort -V | tail -1) != "$latest" ]]; then
+        echo "当前 v$current，最新正式版 v$latest，无需更新。"
+        return 0
+    fi
+    echo "准备更新 Sing-box v$current → v$latest"
+    name="sing-box-$latest-linux-$arch"
+    digest=$(jq -er --arg file "$name.tar.gz" '.assets[] | select(.name == $file) | .digest' "$tmp/release")
+    [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "缺少官方 SHA-256 校验值。"; return 1; }
+    "${download[@]}" "https://github.com/SagerNet/sing-box/releases/download/v$latest/$name.tar.gz" -o "$tmp/core.tar.gz" || return 1
+    echo "${digest#sha256:}  $tmp/core.tar.gz" | sha256sum -c - || return 1
+    tar -xzOf "$tmp/core.tar.gz" "$name/sing-box" > "$tmp/sing-box" && chmod 755 "$tmp/sing-box" || return 1
+    [[ $("$tmp/sing-box" version | awk 'NR==1 {print $NF}') == "$latest" ]] || return 1
+    "$tmp/sing-box" check -c "$dir/sb.json" || { echo "当前配置不兼容，保留原内核。"; return 1; }
+    core_auto_enabled && core_running || { echo "更新已取消。"; return 0; }
+    [[ $("$dir/sing-box" version | awk 'NR==1 {print $NF}') == "$current" ]] || return 1
+    ln "$dir/sing-box" "$tmp/previous" && mv -f "$tmp/sing-box" "$dir/sing-box" || return 1
+    if core_restart; then
+        echo "已更新至 v$latest。"
+        return 0
+    fi
+    echo "启动失败，正在回滚至 v$current。"
+    if ! mv -f "$tmp/previous" "$dir/sing-box"; then
+        trap - EXIT
+        echo "还原失败，原内核保存在 $tmp/previous"
+    elif ! core_restart; then
+        echo "已恢复原内核，服务未能启动，请检查运行日志。"
+    fi
+    return 1
+)
+
+if [[ $1 == --auto-update-core ]]; then
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    date '+[%F %T] 检查 Sing-box 正式版'
+    core_auto_update || { echo "本次更新失败。"; exit 1; }
+    exit 0
+fi
+
 stty erase $'\b' 2>/dev/null || stty erase '^H' 2>/dev/null
 #[[ -e /etc/hosts ]] && grep -qE '^ *172.65.251.78 gitlab.com' /etc/hosts || echo -e '\n172.65.251.78 gitlab.com' >> /etc/hosts
 if [[ -f /etc/redhat-release ]]; then
@@ -1203,7 +1291,250 @@ white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 echo
 }
 
+naive_info(){
+    jq -r '.inbounds[] | select(.tag == "naive-sb" and .type == "naive") |
+        [.tls.server_name, .listen_port, (.network // "both"), .users[0].username, .users[0].password] | @tsv' /etc/s-box/sb.json
+}
+
+naive_label(){
+    case $1 in
+        tcp) echo 'HTTP/2 (TCP)' ;;
+        udp) echo 'HTTP/3 (UDP)' ;;
+        both) echo 'HTTP/2 + HTTP/3 (TCP + UDP)' ;;
+    esac
+}
+
+naive_transports(){
+    case $1 in
+        tcp) echo h2 ;;
+        udp) echo h3 ;;
+        both) echo 'h2 h3' ;;
+    esac
+}
+
+# 切换协议时，只允许复用当前 Naive 入站已经使用的传输和端口。
+naive_port_free(){
+    local port=$1 mode=$2 current=$3 previous=$4
+    if [[ $mode != udp && ( $port != "$current" || $previous == udp ) ]]; then
+        [[ -z $(ss -H -ltn "sport = :$port") ]] || return 1
+    fi
+    if [[ $mode != tcp && ( $port != "$current" || $previous == tcp ) ]]; then
+        [[ -z $(ss -H -lun "sport = :$port") ]] || return 1
+    fi
+    return 0
+}
+
+naive_cert(){
+    local domain=$1 home=/etc/s-box/naive-acme dir=/etc/s-box/naive-acme/certs/$1 rc=0
+    local hash=b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b
+    local -a acme=(bash "$home/acme.sh" --home "$home")
+    mkdir -p "$dir" && chmod 700 "$home" "$dir" || return 1
+    if ! echo "$hash  $home/acme.sh" | sha256sum -c - >/dev/null 2>&1; then
+        curl -fsSL --retry 2 https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.8/acme.sh -o "$home/acme.tmp" &&
+            echo "$hash  $home/acme.tmp" | sha256sum -c - &&
+            mv "$home/acme.tmp" "$home/acme.sh" || return 1
+    fi
+    if ! openssl x509 -checkend 604800 -noout -in "$dir/fullchain.pem" >/dev/null 2>&1 ||
+       [[ ! -s "$dir/key.pem" ]]; then
+        if [[ -n $(ss -H -ltn 'sport = :80') ]]; then
+            red "TCP 80 已被占用。请先释放此端口，以便申请和续期证书。"
+            return 1
+        fi
+        blue "正在通过 Let's Encrypt 为 $domain 申请证书……"
+        "${acme[@]}" --issue --server letsencrypt --standalone -d "$domain" --keylength ec-256 || rc=$?
+        # acme.sh 返回 2 表示已有证书尚未到续期时间。
+        [[ $rc == 0 || $rc == 2 ]] || return 1
+        "${acme[@]}" --install-cert -d "$domain" --ecc \
+            --fullchain-file "$dir/fullchain.pem" --key-file "$dir/key.pem" || return 1
+    fi
+    openssl verify -purpose sslserver -verify_hostname "$domain" -untrusted "$dir/fullchain.pem" "$dir/fullchain.pem"
+}
+
+ensure_cron(){
+    if command -v apk >/dev/null; then
+        rc-update add crond default || return 1
+        rc-service crond status >/dev/null || rc-service crond start
+    elif [[ -x /usr/sbin/cron ]]; then
+        systemctl enable --now cron
+    else
+        systemctl enable --now crond
+    fi
+}
+
+read_cron(){
+    if ! LC_ALL=C crontab -l > "$1/cron" 2>"$1/err"; then
+        grep -Eqi 'no crontab|no such file or directory' "$1/err" || { cat "$1/err"; return 1; }
+    fi
+}
+
+naive_cron(){
+    local home=/etc/s-box/naive-acme domain=$1
+    [[ -z $domain ]] || ensure_cron || return 1
+    (
+        sed '/# sb-naive-renew$/d' "$2"
+        if [[ -n $domain ]]; then
+            echo "$((RANDOM % 60)) 3 * * * /bin/bash $home/acme.sh --home $home --renew -d $domain --ecc >>$home/renew.log 2>&1 # sb-naive-renew"
+        fi
+    ) | crontab -
+}
+
+# 保留旧模板的每一行和已有入站下标，其他菜单仍按固定行号修改配置。
+naive_render(){
+    jq -Rjs --slurpfile nodes "$2" '
+        $nodes[0] as $node | fromjson as $old |
+        ($old | .inbounds |= (map(select(.tag != "naive-sb")) + [$node | select(. != null)])) as $expected |
+        split("\n") |
+        first(keys[] as $i | select(.[$i] == "]," or (.[$i] | startswith(",{\"type\":\"naive\",\"tag\":\"naive-sb\","))) | $i) as $end |
+        .[$end] = ((if $node then "," + ($node|tojson) else "" end) + "],") |
+        join("\n") | if fromjson == $expected then . else error("无法安全修改入站配置") end
+    ' "$1" > "$3" && [[ -s $3 ]]
+}
+
+naive_healthy(){
+    local domain=$1 port=$2 mode=$3 addr result
+    if command -v apk >/dev/null; then
+        rc-service sing-box status >/dev/null || return 1
+    else
+        systemctl is-active --quiet sing-box || return 1
+    fi
+    [[ -z $domain ]] && return 0
+    # 双协议下 QUIC 启动失败时，内核仍可能只启动 TCP。
+    if [[ $mode != tcp ]]; then
+        ss -H -lunp "sport = :$port" | grep -q '"sing-box"' || return 1
+    fi
+    [[ $mode == udp ]] && return 0
+    for addr in '[::1]' 127.0.0.1; do
+        result=$(timeout 5 openssl s_client -connect "$addr:$port" -servername "$domain" -alpn h2 \
+            -verify_return_error -verify_hostname "$domain" </dev/null 2>/dev/null) &&
+            [[ $result == *"ALPN protocol: h2"* ]] && return 0
+    done
+    return 1
+}
+
+naive_apply() (
+    local domain=$1 port=$2 mode=$3 dir=/etc/s-box tmp file attempt
+    umask 077
+    tmp=$(mktemp -d "$dir/.naive.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    : > "$tmp/node"
+    if [[ -n $domain ]]; then
+        [[ $mode == tcp || $mode == udp || $mode == both ]] || return 1
+        # 省略 network 时 Sing-box 在同一端口同时监听 TCP 和 UDP。
+        jq -ce --arg host "$domain" --argjson port "$port" --arg mode "$mode" --arg path "$dir/naive-acme/certs/$domain" '
+            {type:"naive",tag:"naive-sb",listen:"::",listen_port:$port,
+             users:[{username:"naive",password:.inbounds[0].users[0].uuid}],
+             tls:{enabled:true,server_name:$host,certificate_path:($path+"/fullchain.pem"),key_path:($path+"/key.pem")}}
+            | if $mode == "both" then . else .network = $mode end
+            | select(.users[0].password | test("^[a-zA-Z0-9_-]+$"))
+        ' "$dir/sb.json" > "$tmp/node" || return 1
+    fi
+    for file in sb10.json sb11.json sb.json; do
+        cp -p "$dir/$file" "$tmp/$file.old" &&
+            naive_render "$dir/$file" "$tmp/node" "$tmp/$file" || return 1
+    done
+    if [[ -n $domain ]]; then
+        naive_cert "$domain" || { red "证书获取失败，请检查域名解析和公网 TCP 80。"; return 1; }
+    fi
+    "$dir/sing-box" check -c "$tmp/sb.json" || return 1
+    read_cron "$tmp" || return 1
+    naive_cron "$domain" "$tmp/cron" || return 1
+    if mv "$tmp/sb10.json" "$tmp/sb11.json" "$tmp/sb.json" "$dir/" && restartsb; then
+        for attempt in 1 2 3; do
+            sleep 1
+            naive_healthy "$domain" "$port" "$mode" && return 0
+        done
+    fi
+    red "应用失败，正在还原配置和续期任务。"
+    for file in sb10.json sb11.json sb.json; do
+        mv "$tmp/$file.old" "$dir/$file"
+    done
+    crontab "$tmp/cron"
+    restartsb
+    return 1
+)
+
+naive_menu(){
+    sbactive
+    local old current previous mode=both domain port choice tool
+    read -r old current previous _ < <(naive_info) || :
+    if [[ -n $old ]]; then
+        mode=$previous
+        blue "NaiveProxy 已启用 $(naive_label "$mode") $old:$current"
+        readp "1 更换域名  2 更换端口  3 停用  4 查看分享链接  5 切换 HTTP/2、HTTP/3  0 返回：" choice
+        case $choice in
+            1) port=$current ;;
+            2) domain=$old; readp "请输入新的监听端口：" port ;;
+            3) naive_apply "" "" || return 1
+               sbshare >/dev/null 2>&1 || yellow "订阅刷新失败，请使用菜单 9 重试。"
+               green "已停用 NaiveProxy 并移除续期任务。"; return ;;
+            4) naive_share; return ;;
+            5) domain=$old; port=$current
+               readp "1 同时启用 HTTP/2 和 HTTP/3  2 仅 HTTP/2  3 仅 HTTP/3  0 返回：" choice
+               case $choice in
+                   1) mode=both ;;
+                   2) mode=tcp ;;
+                   3) mode=udp ;;
+                   *) return 0 ;;
+               esac
+               if [[ $mode == "$previous" ]]; then
+                   blue "当前已经是 $(naive_label "$mode")。"
+                   return 0
+               fi ;;
+            *) return ;;
+        esac
+    fi
+    for tool in jq ss crontab socat openssl sha256sum; do
+        command -v "$tool" >/dev/null || { red "缺少 $tool，请先安装该依赖。"; return 1; }
+    done
+    if [[ -z $domain ]]; then
+        yellow "请使用直连本机的域名，关闭 CDN 代理并放行 TCP 80。自动申请和续期 Let's Encrypt 证书。"
+        yellow "将启用 $(naive_label "$mode")，请使用支持 Naive 的 Mihomo 或 Sing-box 1.13+ 客户端。"
+        readp "请输入已解析到本机的域名（回车取消）：" domain
+        [[ -n $domain ]] || return 0
+        domain=${domain,,}
+        if [[ ${#domain} -gt 253 || ! $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+            red "域名格式错误，请只输入域名，例如 proxy.example.com。"; return 1
+        fi
+        if [[ -z $port ]]; then
+            port=443
+            while ! naive_port_free "$port" "$mode" "$current" "$previous"; do
+                port=$(shuf -i 10000-65535 -n 1) || return 1
+            done
+        fi
+    fi
+    if [[ ! $port =~ ^[1-9][0-9]{0,4}$ || $port -gt 65535 || $port == 80 ]] ||
+       ! naive_port_free "$port" "$mode" "$current" "$previous"; then
+        red "端口无效、已占用或为证书验证预留。请更换端口后重试。"; return 1
+    fi
+    naive_apply "$domain" "$port" "$mode" || { red "NaiveProxy 配置未生效。"; return 1; }
+    sbshare >/dev/null 2>&1 || yellow "订阅刷新失败，请使用菜单 9 重试。"
+    green "NaiveProxy 已启用 $(naive_label "$mode")，请放行对应的 $port 端口，证书将自动续期。"
+    naive_share
+}
+
+naive_share(){
+    local domain port mode user password link transport scheme label
+    read -r domain port mode user password < <(naive_info) || return 0
+    (umask 077; : > /etc/s-box/naive.txt) || return 1
+    for transport in $(naive_transports "$mode"); do
+        case $transport in
+            h2) scheme=https; label=HTTP/2 ;;
+            h3) scheme=quic; label=HTTP/3 ;;
+        esac
+        link="naive+$scheme://$user:$password@$domain:$port"
+        printf '%s\n' "$link" >> /etc/s-box/naive.txt
+        green "NaiveProxy $label 分享链接"
+        printf '%s\n' "$link"
+        qrencode -o - -t ANSIUTF8 "$link" || yellow "二维码生成失败，可复制上方链接。"
+    done
+}
+
 sb_client(){
+local naive_host naive_port naive_mode naive_user naive_password
+local -a naive_protocols=()
+if read -r naive_host naive_port naive_mode naive_user naive_password < <(naive_info); then
+    read -ra naive_protocols < <(naive_transports "$naive_mode")
+fi
 
 sbhy2ports(){
 if [[ -n $hy2_ports ]]; then
@@ -1214,16 +1545,41 @@ fi
 }
 
 sbany1(){
+  local transport
+  for transport in "${naive_protocols[@]}"; do
+    echo "\"naive-$transport-$hostname\","
+  done
   if [[ "$sbnh" != "1.10" ]]; then
     echo "\"anytls-$hostname\","
   fi
 }
 clany1(){
+  local transport
+  for transport in "${naive_protocols[@]}"; do
+    echo "- naive-$transport-$hostname"
+    printf '    '
+  done
   if [[ "$sbnh" != "1.10" ]]; then
     echo "- anytls-$hostname"
   fi
 }
 sbany2(){
+  local transport quic
+  for transport in "${naive_protocols[@]}"; do
+    [[ $transport == h3 ]] && quic=true || quic=false
+    cat <<EOF
+         {
+            "type": "naive",
+            "tag": "naive-$transport-$hostname",
+            "quic": $quic,
+            "server": "$naive_host",
+            "server_port": $naive_port,
+            "username": "$naive_user",
+            "password": "$naive_password",
+            "tls": {"enabled": true, "server_name": "$naive_host"}
+         },
+EOF
+  done
   if [[ "$sbnh" != "1.10" ]]; then
     cat <<EOF
          {
@@ -1245,6 +1601,20 @@ EOF
   fi
 }
 clany2(){
+  local transport protocol
+  for transport in "${naive_protocols[@]}"; do
+    [[ $transport == h3 ]] && protocol=quic || protocol=https
+    cat <<EOF
+- name: naive-$transport-$hostname
+  type: naive
+  server: "$naive_host"
+  port: $naive_port
+  username: "$naive_user"
+  password: "$naive_password"
+  protocol: $protocol
+  sni: "$naive_host"
+EOF
+  done
   if [[ "$sbnh" != "1.10" ]]; then
     cat <<EOF
 - name: anytls-$hostname
@@ -2548,8 +2918,7 @@ warpwg
 inssbjsonser
 sbservice
 sbactive
-#curl -sL https://gitlab.com/rwkgyg/sing-box-yg/-/raw/main/version/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v
-curl -sL https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v
+echo "$sb_local_version" > /etc/s-box/v
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 lnsb && blue "Sing-box-yg脚本安装成功，脚本快捷方式：sb" && cronsb
 echo
@@ -3833,17 +4202,27 @@ rm /tmp/crontab.tmp
 }
 
 lnsb(){
-rm -rf /usr/bin/sb
-curl -L -o /usr/bin/sb -# --retry 2 --insecure https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sb.sh
-chmod +x /usr/bin/sb
+local tmp
+tmp=$(mktemp /usr/bin/.sb.XXXXXX) || return 1
+if [[ $1 != update && -f $sb_local_path ]]; then
+    cp "$sb_local_path" "$tmp" || { rm -f "$tmp"; return 1; }
+else
+    curl -fsSL --retry 2 "$sb_source/sb.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+fi
+if ! bash -n "$tmp" || ! grep -q '^naive_menu()' "$tmp" || ! grep -q '^core_auto_update()' "$tmp"; then
+    rm -f "$tmp"
+    red "脚本无效或缺少 NaiveProxy、内核自动更新功能，已保留原脚本。"
+    return 1
+fi
+chmod 755 "$tmp" && mv -f "$tmp" /usr/bin/sb
 }
 
 upsbyg(){
 if [[ ! -f '/usr/bin/sb' ]]; then
 red "未正常安装Sing-box-yg" && exit
 fi
-lnsb
-curl -sL https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v
+lnsb update || return 1
+sed -n 's/^sb_local_version=//p' /usr/bin/sb > /etc/s-box/v
 green "Sing-box-yg安装脚本升级成功" && sleep 5 && sb
 }
 
@@ -3860,6 +4239,29 @@ fi
 inscore=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}')
 }
 
+core_auto_toggle() (
+    local tmp tool
+    tmp=$(mktemp -d /etc/s-box/.cron.XXXXXX) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    read_cron "$tmp" || return 1
+    sed '/# sb-core-auto-update$/d' "$tmp/cron" > "$tmp/new" || return 1
+    if grep -q '^[^#].*# sb-core-auto-update$' "$tmp/cron"; then
+        crontab "$tmp/new" || return 1
+        green "已关闭 Sing-box 内核自动更新。"
+        return 0
+    fi
+    for tool in curl jq flock tar sha256sum; do
+        command -v "$tool" >/dev/null || { red "缺少 $tool，无法启用自动更新。"; return 1; }
+    done
+    if ! grep -qs '^core_auto_update()' /usr/bin/sb; then
+        lnsb || return 1
+    fi
+    ensure_cron || return 1
+    echo "0 4 * * 1 /bin/bash /usr/bin/sb --auto-update-core >>/etc/s-box/core-update.log 2>&1 # sb-core-auto-update" >> "$tmp/new" || return 1
+    crontab "$tmp/new" || return 1
+    green "已开启，每周一 04:00 检查并更新正式版。日志：/etc/s-box/core-update.log"
+)
+
 upsbcroe(){
 sbactive
 lapre
@@ -3867,9 +4269,17 @@ lapre
 green "1：升级/切换Sing-box最新正式版 v$latcore  ${bblue}${lat}${plain}"
 green "2：升级/切换Sing-box最新测试版 v$precore  ${bblue}${pre}${plain}"
 green "3：切换Sing-box某个正式版或测试版，需指定版本号 (建议1.10.0以上版本)"
+if core_auto_enabled; then
+green "4：关闭内核自动更新【已开启，每周一 04:00 检查正式版】"
+else
+green "4：开启内核自动更新【已关闭，每周一 04:00 检查正式版】"
+fi
 green "0：返回上层"
-readp "请选择【0-3】：" menu
-if [ "$menu" = "1" ]; then
+readp "请选择【0-4】：" menu
+if [ "$menu" = "4" ]; then
+core_auto_toggle || { red "内核自动更新开关设置失败，请检查上方提示。"; return 1; }
+return 0
+elif [ "$menu" = "1" ]; then
 upcore=$(curl -Ls https://github.com/SagerNet/sing-box/releases/latest | grep -oP 'tag/v\K[0-9.]+' | head -n 1)
 elif [ "$menu" = "2" ]; then
 upcore=$(curl -Ls https://github.com/SagerNet/sing-box/releases | grep -oP '/tag/v\K[0-9.]+-[^"]+' | head -n 1)
@@ -3911,6 +4321,11 @@ fi
 }
 
 unins(){
+if [[ -d /etc/s-box ]]; then
+    (set -o pipefail; umask 077
+     crontab -l | sed '/# sb-naive-renew$/d; /# sb-core-auto-update$/d' > /etc/s-box/cron.tmp &&
+        crontab /etc/s-box/cron.tmp)
+fi
 if command -v apk >/dev/null 2>&1; then
 for svc in sing-box argo; do
 rc-service "$svc" stop >/dev/null 2>&1
@@ -3934,7 +4349,7 @@ iptables -t nat -F PREROUTING >/dev/null 2>&1
 netfilter-persistent save >/dev/null 2>&1
 service iptables save >/dev/null 2>&1
 green "Sing-box卸载完成！"
-blue "欢迎继续使用Sing-box-yg脚本：bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sb.sh)"
+blue "重新运行 Holy-Fak 自用分支：bash <(curl -fsSL $sb_source/sb.sh)"
 echo
 }
 
@@ -3955,11 +4370,13 @@ fi
 }
 
 sbshare(){
+rm -f /etc/s-box/naive.txt
 rm -rf /etc/s-box/{jhdy,vl_reality,vm_ws_argols,vm_ws_argogd,vm_ws,vm_ws_tls,hy2,tuic5,an}.txt
 result_vl_vm_hy_tu && resvless && resvmess && reshy2 && restu5
 if [[ "$sbnh" != "1.10" ]]; then
 resan
 fi
+naive_share
 cat /etc/s-box/vl_reality.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 cat /etc/s-box/vm_ws_argols.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 cat /etc/s-box/vm_ws_argogd.txt 2>/dev/null >> /etc/s-box/jhdy.txt
@@ -3968,6 +4385,7 @@ cat /etc/s-box/vm_ws_tls.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 cat /etc/s-box/hy2.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 cat /etc/s-box/tuic5.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 cat /etc/s-box/an.txt 2>/dev/null >> /etc/s-box/jhdy.txt
+cat /etc/s-box/naive.txt 2>/dev/null >> /etc/s-box/jhdy.txt
 v2sub=$(cat /etc/s-box/jhdy.txt 2>/dev/null)
 echo "$v2sub" > /etc/s-box/jhsub.txt
 echo
@@ -4072,6 +4490,10 @@ echo -e "🚀【    Tuic-v5    】${yellow}端口:$tu5_port  证书形式:$tu5_z
 if [[ "$sbnh" != "1.10" ]]; then
 echo -e "🚀【    Anytls     】${yellow}端口:$an_port  证书形式:$an_zs${plain}"
 fi
+local naive_host naive_port naive_mode
+if read -r naive_host naive_port naive_mode _ < <(naive_info); then
+    yellow "🚀【  NaiveProxy   】$(naive_label "$naive_mode") $naive_host:$naive_port  证书自动续期"
+fi
 if [ -s /etc/s-box/subport.log ]; then
 showsubport=$(cat /etc/s-box/subport.log)
 if ps -ef 2>/dev/null | grep "$showsubport" | grep -v grep >/dev/null; then
@@ -4162,7 +4584,7 @@ case $(uname -m) in
 aarch64) cpu=arm64;;
 x86_64) cpu=amd64;;
 esac
-curl -L -o /etc/s-box/sbwpph -# --retry 2 --insecure https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sbwpph_$cpu
+curl -fL -o /etc/s-box/sbwpph -# --retry 2 "$sb_source/sbwpph_$cpu"
 chmod +x /etc/s-box/sbwpph
 fi
 ps -ef | grep '[s]bwpph' | awk '{print $2}' | xargs kill 2>/dev/null
@@ -4294,19 +4716,30 @@ sb
 fi
 }
 
+sb_branch_info(){
+    green "Sing-box-yg · Holy-Fak 自用分支  $sb_local_version"
+    white "本分支  https://github.com/$sb_repo"
+    white "原项目  https://github.com/yonggekkk/sing-box-yg（甬哥）"
+    blue "新增 NaiveProxy（HTTP/2 + HTTP/3）和自动证书，见菜单 17"
+    blue "可选内核自动更新，见菜单 8 → 4，默认关闭"
+}
+
 sbsm(){
-echo
-green "关注甬哥YouTube频道：https://youtube.com/@ygkkk?sub_confirmation=1 了解最新代理协议与翻墙动态"
-echo
-blue "sing-box-yg脚本视频教程：https://www.youtube.com/playlist?list=PLMgly2AulGG_Affv6skQXWnVqw7XWiPwJ"
-echo
-blue "sing-box-yg脚本博客说明：http://ygkkk.blogspot.com/2023/10/sing-box-yg.html"
-echo
-blue "sing-box-yg脚本项目地址：https://github.com/yonggekkk/sing-box-yg"
-echo
-blue "推荐甬哥新品：ArgoSBX一键无交互小钢炮脚本"
-blue "ArgoSBX项目地址：https://github.com/yonggekkk/argosbx"
-echo
+    echo
+    sb_branch_info
+    echo
+    green "本分支一键脚本"
+    white "bash <(curl -fsSL $sb_source/sb.sh)"
+    echo
+    white "首次运行请选 1 安装，之后输入 sb 打开菜单。选 7 更新本分支脚本。"
+    white "选 17 输入直连本机的域名，放行 TCP 80 用于证书申请和续期。"
+    white "双协议共用端口号，请同时放行该端口的 TCP 和 UDP。"
+    white "选 17 → 5 切换传输模式，选 17 → 4 查看分享链接和二维码。"
+    white "选 8 → 4 开启内核自动更新后，每周一 04:00 检查正式版。"
+    echo
+    blue "原项目教程  https://ygkkk.blogspot.com/2023/10/sing-box-yg.html"
+    blue "甬哥视频    https://www.youtube.com/playlist?list=PLMgly2AulGG_Affv6skQXWnVqw7XWiPwJ"
+    echo
 }
 
 clear
@@ -4318,11 +4751,9 @@ echo -e "${bblue}     ░██        ░${plain}██    ░██ ██    
 echo -e "${bblue}     ░██ ${plain}        ░██    ░░██        ░██ ░██       ░${red}██ ░██       ░██ ░██ ${plain}  "
 echo -e "${bblue}     ░█${plain}█          ░██ ██ ██         ░██  ░░${red}██     ░██  ░░██     ░██  ░░██ ${plain}  "
 white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
-white "甬哥Github项目  ：github.com/yonggekkk"
-white "甬哥Blogger博客 ：ygkkk.blogspot.com"
-white "甬哥YouTube频道 ：www.youtube.com/@ygkkk"
+sb_branch_info
 white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 
-white "Vless-reality-vision、Vmess-ws(tls)+Argo、Hy2、Tuic、Anytls 五协议共存脚本"
+white "Vless-reality-vision、Vmess-ws(tls)+Argo、Hy2、Tuic、Anytls、NaiveProxy"
 white "脚本快捷方式：sb"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 green " 1. 一键安装 Sing-box" 
@@ -4332,8 +4763,8 @@ green " 3. 变更配置 【双证书TLS/UUID路径/Argo/IP优先/TG通知/Warp/�
 green " 4. 更改主端口/添加多端口跳跃复用" 
 green " 5. 三通道域名分流"
 green " 6. 关闭/重启 Sing-box"   
-green " 7. 更新 Sing-box-yg 脚本"
-green " 8. 更新/切换/指定 Sing-box 内核版本"
+green " 7. 更新 Holy-Fak 自用分支脚本"
+green " 8. 更新/切换/指定 Sing-box 内核版本、自动更新开关"
 white "----------------------------------------------------------------------------------"
 green " 9. 刷新并查看节点 【Mihomo/SFA+SFI+SFW三合一配置/订阅链接/推送TG通知】"
 green "10. 查看 Sing-box 运行日志"
@@ -4343,19 +4774,21 @@ green "13. 管理 Warp 查看Netflix/ChatGPT解锁情况"
 green "14. 添加 WARP-plus-Socks5 代理模式 【本地Warp/多地区Psiphon-VPN】"
 green "15. 更换IP刷新本地IP、调整IPV4/IPV6配置输出"
 white "----------------------------------------------------------------------------------"
-green "16. Sing-box-yg脚本使用说明书"
+green "16. 本分支说明、一键脚本与使用教程"
+green "17. NaiveProxy 【HTTP/2 + HTTP/3 / 自动申请证书 / 更换端口 / 停用】"
 white "----------------------------------------------------------------------------------"
 green " 0. 退出脚本"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 insV=$(cat /etc/s-box/v 2>/dev/null)
-latestV=$(curl -sL https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/version | awk -F "更新内容" '{print $1}' | head -n 1)
+latestV=$(curl -fsSL --max-time 5 "$sb_source/version" | awk -F "更新内容" 'NR==1 {print $1}')
+[[ $latestV == *-naive.* ]] || latestV=$sb_local_version
 if [ -f /etc/s-box/v ]; then
 if [ "$insV" = "$latestV" ]; then
 echo -e "当前 Sing-box-yg 脚本最新版：${bblue}${insV}${plain} (已安装)"
 else
 echo -e "当前 Sing-box-yg 脚本版本号：${bblue}${insV}${plain}"
 echo -e "检测到最新 Sing-box-yg 脚本版本号：${yellow}${latestV}${plain} (可选择7进行更新)"
-echo -e "${yellow}$(curl -sL https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/version)${plain}"
+echo -e "${yellow}$(curl -fsSL --max-time 5 "$sb_source/version")${plain}"
 fi
 else
 echo -e "当前 Sing-box-yg 脚本版本号：${bblue}${latestV}${plain}"
@@ -4456,7 +4889,7 @@ showprotocol
 fi
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 echo
-readp "请输入数字【0-16】:" Input
+readp "请输入数字【0-17】:" Input
 case "$Input" in  
  1 ) instsllsingbox;;
  2 ) unins;;
@@ -4474,5 +4907,6 @@ case "$Input" in
 14 ) inssbwpph;;
 15 ) rm -rf /etc/s-box/cfvmadd_local.txt && wgcfgo && sbshare;;
 16 ) sbsm;;
+17 ) naive_menu;;
  * ) exit 
 esac
