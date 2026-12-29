@@ -2,7 +2,7 @@
 export LANG=en_US.UTF-8
 sb_repo=Holy-Fak/sing-box-yg
 sb_source=https://raw.githubusercontent.com/$sb_repo/main
-sb_local_version=v26.4.11-naive.4
+sb_local_version=v26.4.11-naive.5
 sb_local_path=$(readlink -f "$0")
 red='\033[0;31m'
 green='\033[0;32m'
@@ -1341,7 +1341,7 @@ naive_cert(){
             return 1
         fi
         blue "正在通过 Let's Encrypt 为 $domain 申请证书……"
-        "${acme[@]}" --issue --server letsencrypt --standalone -d "$domain" --keylength ec-256 || rc=$?
+        "${acme[@]}" --issue --server letsencrypt --standalone -d "$domain" --keylength ec-384 || rc=$?
         # acme.sh 返回 2 表示已有证书尚未到续期时间。
         [[ $rc == 0 || $rc == 2 ]] || return 1
         "${acme[@]}" --install-cert -d "$domain" --ecc \
@@ -1433,7 +1433,7 @@ naive_apply() (
             naive_render "$dir/$file" "$tmp/node" "$tmp/$file" || return 1
     done
     if [[ -n $domain ]]; then
-        naive_cert "$domain" || { red "证书获取失败，请检查域名解析和公网 TCP 80。"; return 1; }
+        naive_cert "$domain" || { red "证书申请、安装或校验失败，请查看上方错误信息。"; return 1; }
     fi
     "$dir/sing-box" check -c "$tmp/sb.json" || return 1
     read_cron "$tmp" || return 1

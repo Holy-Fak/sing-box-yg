@@ -11,7 +11,8 @@ cat > "$work/acme-stub" <<'EOF'
 set -e
 echo "$*" >> acme-args
 case $3 in
-    --issue) [[ $4 == --server && $5 == letsencrypt && $6 == --standalone && $8 == proxy.example.com ]] ;;
+    --issue) [[ $4 == --server && $5 == letsencrypt && $6 == --standalone && $8 == proxy.example.com &&
+                $9 == --keylength && ${10} == ec-384 ]] ;;
     --install-cert)
         [[ $6 == --ecc && $7 == --fullchain-file && $9 == --key-file ]]
         cp cert.pem "$8"
